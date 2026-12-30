@@ -235,6 +235,22 @@ resource "aws_cloudwatch_metric_alarm" "throttles" {
   alarm_actions       = [aws_sns_topic.alerts.arn]
 }
 
+# The old-URL redirect isn't metered, so watch its traffic: normal use is a few
+# requests a day, and only a flood could pass Lambda's free million a month.
+resource "aws_cloudwatch_metric_alarm" "redirect_flood" {
+  alarm_name          = "stockpulse-redirect-flood"
+  namespace           = "AWS/Lambda"
+  metric_name         = "Invocations"
+  dimensions          = { FunctionName = aws_lambda_function.app.function_name }
+  statistic           = "Sum"
+  period              = 3600
+  evaluation_periods  = 1
+  threshold           = 5000
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+}
+
 # Backup for the meter: emails if the real bill passes $0.50 or $1. Budgets
 # only notify; they don't stop spending.
 resource "aws_budgets_budget" "monthly" {
