@@ -1,5 +1,5 @@
-# Push to main: run the backend tests, then build the image and deploy it to
-# AWS Lambda. Logs in with GitHub OIDC (infra/github.tf), so no AWS keys are
+# Push to main: run the backend tests, then build the zip package and deploy it
+# to AWS Lambda. Logs in with GitHub OIDC (infra/github.tf), so no AWS keys are
 # stored in GitHub. Infrastructure changes still go through `terraform apply`.
 # Actions are pinned to commit SHAs: this job holds AWS credentials, and a
 # moved tag on a compromised action could otherwise steal them.
@@ -17,7 +17,8 @@ concurrency:
 env:
   AWS_REGION: us-west-2
   AWS_ROLE_ARN: arn:aws:iam::028011396067:role/stockpulse-github-deploy
-  FUNCTION: stockpulse
+  FUNCTION: stockpulse-web
+  PACKAGE_BUCKET: stockpulse-deploy-028011396067
 
 jobs:
   test:
@@ -41,30 +42,31 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12" # same as the Lambda runtime
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Build the package
+        run: |
+          (cd frontend && npm ci && npm run build)
+          infra/build-zip.sh
+
+      # After the build, so build tools never see the AWS credentials.
       - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
           role-to-assume: ${{ env.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
-      - id: ecr
-        uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2.1.7
-      # The Dockerfile pulls the Lambda Web Adapter from public.ecr.aws; logged-in
-      # pulls avoid its rate limit on shared runner IPs. Public ECR lives in us-east-1.
-      - name: Log in to public ECR
-        run: aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin public.ecr.aws
 
-      # Tag each image with its commit so every deploy can be traced back.
-      # --provenance=false: Lambda rejects images carrying build attestations.
-      - name: Build and push image
+      # Through S3 because Lambda takes at most 50 MB directly.
+      - name: Deploy the package
         run: |
-          IMAGE=${{ steps.ecr.outputs.registry }}/stockpulse:${{ github.sha }}
-          docker build --provenance=false -t "$IMAGE" .
-          docker push "$IMAGE"
-          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
-
-      - name: Point the function at the new image
-        run: |
-          aws lambda update-function-code --function-name "$FUNCTION" --image-uri "$IMAGE" > /dev/null
+          aws s3 cp build/stockpulse.zip "s3://$PACKAGE_BUCKET/stockpulse.zip" --only-show-errors
+          aws lambda update-function-code --function-name "$FUNCTION" \
+            --s3-bucket "$PACKAGE_BUCKET" --s3-key stockpulse.zip > /dev/null
           aws lambda wait function-updated --function-name "$FUNCTION"
+          aws s3 rm "s3://$PACKAGE_BUCKET/stockpulse.zip" --only-show-errors
 
       - name: Smoke test
         run: |
