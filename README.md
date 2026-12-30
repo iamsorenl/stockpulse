@@ -2,7 +2,7 @@
 
 A live stock app that puts price trends and crowd sentiment on the same chart.
 
-**Live:** https://t4brsvyq6qmnknw4lwquukjhhe0rsdqa.lambda-url.us-west-2.on.aws/
+**Live:** https://whxyclqjzgmx4eq2lettla53ma0ltpcl.lambda-url.us-west-2.on.aws/
 (AWS Lambda, inside the free tier; the first load after idle takes a few seconds)
 
 - Search by symbol or company name, then view candlesticks with 20 and 50 day
@@ -39,8 +39,7 @@ stockpulse/
 │   │   └── components/ PriceChart (lightweight-charts), SentimentPanel, TickerChat, ...
 │   ├── vite.config.ts  Dev server (:5173) + proxy for /api and /health
 │   └── .env.example
-├── infra/              Terraform for the AWS deploy
-├── Dockerfile          Lambda container image (frontend build + backend)
+├── infra/              Terraform for the AWS deploy, build-zip.sh, old-URL redirect
 └── README.md
 ```
 
@@ -184,43 +183,53 @@ Symbol OR company-name match. Empty list on no match — never an error.
 
 One AWS Lambda function serves both the API and the built frontend at one URL
 (`backend/app/main.py` mounts `frontend/dist` at `/` after `/api` and
-`/health`). The app runs as a container image with the
-[Lambda Web Adapter](https://github.com/awslabs/aws-lambda-web-adapter), so it
-is the same FastAPI app as local dev, unchanged.
+`/health`). The app is a zip package on Lambda's Python runtime
+with the [Lambda Web Adapter](https://github.com/awslabs/aws-lambda-web-adapter),
+so it is the same FastAPI app as local dev, unchanged.
 
 ```
-browser -> Lambda Function URL -> container (FastAPI + built frontend)
-                                    |-- DynamoDB: cache, sentiment history, Groq cap, usage meter
-                                    '-- SSM Parameter Store: Groq key, read at startup
+browser -> Lambda Function URL -> Lambda (FastAPI + built frontend)
+                                 |-- DynamoDB: cache, sentiment history, Groq cap, usage meter
+                                 '-- SSM Parameter Store: Groq key, read at startup
 ```
 
 All infrastructure is Terraform in `infra/`. Pushes to `main` run the tests,
-then build, push and deploy a new image (`.github/workflows/deploy.yml`). The
+then build and deploy a new zip package (`.github/workflows/deploy.yml`). The
 workflow logs in to AWS with GitHub OIDC, so GitHub stores no AWS keys.
 
 ### First-time setup
 
-Needs the AWS CLI (configured), Terraform and Docker.
+Needs the AWS CLI (configured), Terraform, Docker, Node.js and Python 3.12.
 
 ```bash
 # 1. Store the Groq key (kept out of Terraform state and the repo)
 aws ssm put-parameter --name /stockpulse/groq-api-key --type SecureString --value <key>
 
-# 2. Create the image registry first; the function needs an image to exist
-cd infra && terraform init && terraform apply -target=aws_ecr_repository.app
+# 2. Create the package bucket and image registry; the functions need their code to exist
+cd infra && terraform init
+terraform apply -target=aws_s3_bucket.deploy -target=aws_ecr_repository.app
 
-# 3. Build and push the first image, tagged "bootstrap"
+# 3. Build and upload the app package
+(cd ../frontend && npm ci && npm run build)
+./build-zip.sh
+aws s3 cp ../build/stockpulse.zip "s3://stockpulse-deploy-$(aws sts get-caller-identity --query Account --output text)/"
+
+# 4. Build and push the old-URL redirect
 ECR=$(terraform output -raw ecr_url)
 aws ecr get-login-password | docker login --username AWS --password-stdin "${ECR%%/*}"
-cd .. && docker build --platform linux/arm64 --provenance=false -t "$ECR:bootstrap" . && docker push "$ECR:bootstrap"
+docker build --platform linux/arm64 --provenance=false -t "$ECR:redirect" redirect && docker push "$ECR:redirect"
 
-# 4. Create everything else, then print the site URL
-cd infra && terraform apply && terraform output url
+# 5. Create everything else, then print the site URL
+terraform apply && terraform output url
 ```
 
+The redirect only exists to keep this site's first URL working. A fork can
+delete it: `infra/redirect/`, and the ECR and `app` function resources in
+`infra/main.tf`.
+
 Then click the confirmation link in the AWS email to get alerts. To deploy
-from a fork, change `github_repo` in `infra/github.tf` and `AWS_ROLE_ARN` in
-the workflow.
+from a fork, change `github_repo` in `infra/github.tf`, and `AWS_ROLE_ARN` and
+`PACKAGE_BUCKET` in the workflow.
 
 ### Staying free
 
@@ -228,13 +237,14 @@ the workflow.
   total in DynamoDB. At 80% of Lambda's free allowance (800k requests or 320k
   GB-seconds) the app sets its own concurrency to 0, which turns the site off
   until you turn it back on:
-  `aws lambda delete-function-concurrency --function-name stockpulse`
+  `aws lambda delete-function-concurrency --function-name stockpulse-web`
 - **DynamoDB** uses fixed capacity (10 reads/10 writes per second), which the
   always-free tier covers. Bursts get slowed down, not billed.
 - **Backups:** email alarms on function errors and throttles, and an AWS
   budget that emails at $0.50 and $1. Budgets only notify; they don't stop
   spending.
-- ECR keeps the newest 3 images, which costs a few cents a month.
+- Lambda stores the zip package free. Container images are billed per GB, so the
+  only one left is the few-MB redirect.
 
 Notes:
 - **Rate limits are per instance.** The per-IP limiter keeps its counts in

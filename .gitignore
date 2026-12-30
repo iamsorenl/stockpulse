@@ -26,3 +26,6 @@ dist/
 *.tfstate
 *.tfstate.*
 *.tfvars
+
+# Lambda package (infra/build-zip.sh)
+/build/

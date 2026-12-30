@@ -33,7 +33,7 @@ resource "aws_iam_role" "deploy" {
   })
 }
 
-# What a deploy needs: push an image to this one repository, point this one
+# What a deploy needs: upload the package to the deploy bucket, point the app's
 # function at it, and read the function URL for the smoke test.
 resource "aws_iam_role_policy" "deploy" {
   name = "deploy-stockpulse"
@@ -42,26 +42,10 @@ resource "aws_iam_role_policy" "deploy" {
     Version = "2012-10-17"
     Statement = [
       {
-        # Docker login to ECR; AWS doesn't allow scoping this one to a repository.
+        # Lambda reads the package with the caller's permissions, hence GetObject.
         Effect   = "Allow"
-        Action   = "ecr:GetAuthorizationToken"
-        Resource = "*"
-      },
-      {
-        Effect = "Allow"
-        Action = [
-          "ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:CompleteLayerUpload",
-          "ecr:InitiateLayerUpload", "ecr:PutImage", "ecr:UploadLayerPart",
-        ]
-        Resource = aws_ecr_repository.app.arn
-      },
-      {
-        # Logged-in pulls from the public ECR registry (where the Lambda Web
-        # Adapter image lives). Anonymous pulls from GitHub's shared runner IPs
-        # get rate-limited (429). Neither action can be scoped to a resource.
-        Effect   = "Allow"
-        Action   = ["ecr-public:GetAuthorizationToken", "sts:GetServiceBearerToken"]
-        Resource = "*"
+        Action   = ["s3:PutObject", "s3:GetObject", "s3:DeleteObject"]
+        Resource = "${aws_s3_bucket.deploy.arn}/stockpulse.zip"
       },
       {
         Effect = "Allow"
@@ -70,7 +54,7 @@ resource "aws_iam_role_policy" "deploy" {
           "lambda:GetFunctionConfiguration", # `aws lambda wait function-updated` polls this
           "lambda:GetFunctionUrlConfig",
         ]
-        Resource = aws_lambda_function.app.arn
+        Resource = aws_lambda_function.web.arn
       },
     ]
   })

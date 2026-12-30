@@ -1,11 +1,6 @@
-# StockPulse on AWS Lambda: container image, public Function URL, DynamoDB
-# storage, Groq key read from SSM at startup.
-#
-# First apply, since the Lambda needs an image that exists:
-#   terraform apply -target=aws_ecr_repository.app
-#   (build + push an image tagged "bootstrap", see README)
-#   terraform apply
-# After that, pushes to main deploy new images via GitHub Actions.
+# StockPulse on AWS Lambda: DynamoDB storage, Groq key read from SSM at startup,
+# alarms and a budget. The app itself is in web.tf. The function here only
+# redirects the site's first URL to it.
 
 provider "aws" {
   region = var.region
@@ -14,14 +9,6 @@ provider "aws" {
 variable "region" {
   type    = string
   default = "us-west-2"
-}
-
-# Image the function is created with. Only used on the first apply: after that,
-# the deploy workflow sets the live image and Terraform ignores it (see
-# lifecycle on aws_lambda_function.app).
-variable "image_tag" {
-  type    = string
-  default = "bootstrap"
 }
 
 # Created once by hand so the key never enters Terraform state:
@@ -33,29 +20,11 @@ variable "groq_key_param" {
 
 data "aws_caller_identity" "me" {}
 
-# --- Image registry ------------------------------------------------------------
+# --- Redirect image registry ------------------------------------------------------------
 
 resource "aws_ecr_repository" "app" {
   name         = "stockpulse"
   force_delete = true # lets `terraform destroy` remove it even with images inside
-}
-
-# Image storage is billed per GB after ECR's first-year allowance; keep only the
-# newest 3 images (the live one plus two to roll back to).
-resource "aws_ecr_lifecycle_policy" "app" {
-  repository = aws_ecr_repository.app.name
-  policy = jsonencode({
-    rules = [{
-      rulePriority = 1
-      description  = "keep the newest 3 images"
-      selection = {
-        tagStatus   = "any"
-        countType   = "imageCountMoreThan"
-        countNumber = 3
-      }
-      action = { type = "expire" }
-    }]
-  })
 }
 
 # --- Permissions the function runs with ------------------------------------------
@@ -139,30 +108,25 @@ resource "aws_iam_role_policy" "table" {
   })
 }
 
-# --- The function -----------------------------------------------------------------
+# --- Redirect from the first URL -----------------------------------------------------------------
 
+# Its URL is printed on resumes, so this function stays, running the few-MB image
+# in infra/redirect/ (pushed by hand, see README).
 resource "aws_lambda_function" "app" {
   function_name = "stockpulse"
   role          = aws_iam_role.lambda.arn
   package_type  = "Image"
-  image_uri     = "${aws_ecr_repository.app.repository_url}:${var.image_tag}"
+  image_uri     = "${aws_ecr_repository.app.repository_url}:redirect"
   architectures = ["arm64"]
-  memory_size   = 1024
-  timeout       = 180 # cold-ticker sentiment takes 90-130 s
+  memory_size   = 128
+  timeout       = 10
 
   # Create the log group (with its retention) before the function can write to it.
   depends_on = [aws_cloudwatch_log_group.app]
 
-  # CI deploys new images (.github/workflows/deploy.yml); don't roll them back.
-  lifecycle {
-    ignore_changes = [image_uri]
-  }
-
   environment {
     variables = {
-      GROQ_API_KEY_PARAM = var.groq_key_param
-      STOCKPULSE_STORE   = "dynamodb"
-      STOCKPULSE_TABLE   = aws_dynamodb_table.app.name
+      TARGET_URL = aws_lambda_function_url.web.function_url
     }
   }
 }
@@ -196,7 +160,7 @@ output "ecr_url" {
   value = aws_ecr_repository.app.repository_url
 }
 
-output "url" {
+output "old_url" {
   value = aws_lambda_function_url.app.function_url
 }
 
@@ -212,7 +176,7 @@ resource "aws_iam_role_policy" "meter_switch" {
     Statement = [{
       Effect   = "Allow"
       Action   = "lambda:PutFunctionConcurrency"
-      Resource = aws_lambda_function.app.arn
+      Resource = aws_lambda_function.web.arn
     }]
   })
 }
@@ -245,7 +209,7 @@ resource "aws_cloudwatch_metric_alarm" "errors" {
   alarm_name          = "stockpulse-errors"
   namespace           = "AWS/Lambda"
   metric_name         = "Errors"
-  dimensions          = { FunctionName = aws_lambda_function.app.function_name }
+  dimensions          = { FunctionName = aws_lambda_function.web.function_name }
   statistic           = "Sum"
   period              = 300
   evaluation_periods  = 1
@@ -261,7 +225,7 @@ resource "aws_cloudwatch_metric_alarm" "throttles" {
   alarm_name          = "stockpulse-throttled"
   namespace           = "AWS/Lambda"
   metric_name         = "Throttles"
-  dimensions          = { FunctionName = aws_lambda_function.app.function_name }
+  dimensions          = { FunctionName = aws_lambda_function.web.function_name }
   statistic           = "Sum"
   period              = 300
   evaluation_periods  = 1

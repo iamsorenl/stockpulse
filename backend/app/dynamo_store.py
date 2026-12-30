@@ -132,7 +132,7 @@ class SharedDailyCap:
 # reaches its limit (default 80% of Lambda's monthly free allowance), the
 # function sets its own reserved concurrency to 0: AWS then rejects all
 # requests, so nothing more is billed. Re-enable with
-#   aws lambda delete-function-concurrency --function-name stockpulse
+#   aws lambda delete-function-concurrency --function-name stockpulse-web
 #
 #   meter    pk="meter#lambda"   sk="YYYY-MM"   requests, gb_seconds
 
